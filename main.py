@@ -20,11 +20,24 @@ app.add_middleware(
 bot_state = {
     "status": "Stopped",
     "running": False,
+    "balance": None,
+    "asset": "EURUSD_otc",
+    "last_price": None,
+    "last_ema_fast": None,
+    "last_ema_slow": None,
+    "last_rsi": None,
+    "logs": [],
     "history": [],
     "error": None,
 }
 
 bot_task: Optional[asyncio.Task] = None
+
+
+def add_log(message: str):
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    bot_state["logs"].insert(0, f"[{timestamp}] {message}")
+    bot_state["logs"] = bot_state["logs"][:30]
 
 
 class StartRequest(BaseModel):
@@ -46,10 +59,27 @@ def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
 
 async def run_bot_loop(config: StartRequest):
     client = AsyncPocketOptionClient(config.ssid, is_demo=True)
+    bot_state["asset"] = config.asset
+    bot_state["error"] = None
+    bot_state["logs"] = []
+
     try:
         bot_state["status"] = "Analyzing..."
-        bot_state["error"] = None
+        add_log(f"Connecting to Pocket Option Demo for {config.asset}...")
         await client.connect()
+        add_log("Connected! Fetching demo balance...")
+
+        try:
+            bal = await client.get_balance()
+            if hasattr(bal, "balance"):
+                bot_state["balance"] = round(float(bal.balance), 2)
+            elif isinstance(bal, dict):
+                bot_state["balance"] = round(float(bal.get("balance", 0)), 2)
+            else:
+                bot_state["balance"] = round(float(bal), 2)
+            add_log(f"Demo Balance: ${bot_state['balance']}")
+        except Exception as e:
+            add_log(f"Balance fetch warning: {e}")
 
         while bot_state["running"]:
             bot_state["status"] = "Analyzing..."
@@ -57,6 +87,7 @@ async def run_bot_loop(config: StartRequest):
             df = pd.DataFrame(candles)
 
             if len(df) < 25 or "close" not in df.columns:
+                add_log(f"Waiting for candle data ({len(df)} received)...")
                 await asyncio.sleep(5)
                 continue
 
@@ -65,15 +96,28 @@ async def run_bot_loop(config: StartRequest):
             ema_slow = close.ewm(span=21, adjust=False).mean()
             rsi = calculate_rsi(close, 14)
 
-            latest_rsi = rsi.iloc[-1]
-            ema_bull = ema_fast.iloc[-1] > ema_slow.iloc[-1]
-            ema_bear = ema_fast.iloc[-1] < ema_slow.iloc[-1]
+            latest_price = round(float(close.iloc[-1]), 5)
+            latest_fast = round(float(ema_fast.iloc[-1]), 5)
+            latest_slow = round(float(ema_slow.iloc[-1]), 5)
+            latest_rsi = round(float(rsi.iloc[-1]), 2)
+
+            bot_state["last_price"] = latest_price
+            bot_state["last_ema_fast"] = latest_fast
+            bot_state["last_ema_slow"] = latest_slow
+            bot_state["last_rsi"] = latest_rsi
+
+            ema_bull = latest_fast > latest_slow
+            ema_bear = latest_fast < latest_slow
 
             signal = None
             if (not config.use_ema or ema_bull) and (not config.use_rsi or latest_rsi < 70):
                 signal = "BUY"
             elif (not config.use_ema or ema_bear) and (not config.use_rsi or latest_rsi > 30):
                 signal = "SELL"
+
+            add_log(
+                f"{config.asset} | Price: {latest_price} | EMA9: {latest_fast} EMA21: {latest_slow} | RSI: {latest_rsi} -> {signal or 'WAIT'}"
+            )
 
             if signal:
                 direction = OrderDirection.CALL if signal == "BUY" else OrderDirection.PUT
@@ -86,21 +130,35 @@ async def run_bot_loop(config: StartRequest):
                     duration=config.duration,
                 )
 
+                order_id = getattr(order, "order_id", "OK")
+                add_log(f"PLACED {signal} ${config.amount} on {config.asset} (ID: {order_id})")
+
                 bot_state["history"].insert(0, {
                     "time": datetime.now().strftime("%H:%M:%S"),
+                    "asset": config.asset,
                     "direction": signal,
                     "amount": config.amount,
-                    "status": f"Placed ({getattr(order, 'order_id', 'OK')})",
+                    "status": f"Placed ({order_id})",
                 })
                 bot_state["history"] = bot_state["history"][:20]
+
+                try:
+                    bal = await client.get_balance()
+                    bot_state["balance"] = round(
+                        float(getattr(bal, "balance", bal if not isinstance(bal, dict) else bal.get("balance", 0))), 2
+                    )
+                except Exception:
+                    pass
+
                 await asyncio.sleep(config.duration)
             else:
                 await asyncio.sleep(5)
 
     except asyncio.CancelledError:
-        pass
+        add_log("Bot stopped by user.")
     except Exception as e:
         bot_state["error"] = str(e)
+        add_log(f"ERROR: {e}")
     finally:
         bot_state["running"] = False
         bot_state["status"] = "Stopped"
